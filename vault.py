@@ -130,6 +130,7 @@ input{width:100%;padding:.6em;font:inherit;color:var(--fg);background:var(--card
 <div id="tags"></div><div id="count" class="mut"></div><div id="list"></div>
 <h2>깨진 링크</h2><div id="broken"></div>
 </main>
+<script id="data" type="application/json">__DATA__</script>
 <script>
 const D=JSON.parse(document.getElementById("data").textContent);
 let tag=null;
@@ -157,7 +158,6 @@ D.broken.forEach(b=>{const c=el("div",null,"card");const a=el("a",b.from);a.setA
  c.appendChild(a);c.appendChild(el("span"," → "+b.href));B.appendChild(c)});
 tagBtns();render();
 </script>
-<script id="data" type="application/json">__DATA__</script>
 </body></html>
 """
 

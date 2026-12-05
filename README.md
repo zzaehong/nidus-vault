@@ -1,4 +1,4 @@
-# nidus-vault
+더블클릭: nidus-vault.command
 html 문서 폴더 -> 정적 사이트(인덱스·검색·태그 필터·백링크·깨진 링크). 표준 라이브러리만.
 
     python3 vault.py <문서폴더> <출력폴더>   # 예: python3 vault.py ./docs site
