@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """nidus-vault 앱: 폴더를 vault로 열어 문서를 검토·피드백하는 로컬 서버. 표준 라이브러리만."""
-import json, mimetypes, os, sys, threading, time, webbrowser
+import json, mimetypes, os, sys, threading, time, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 CONFIG = os.path.expanduser("~/.nidus-vault.json")   # 최근 폴더만 로컬에 저장
 FB = ".nidus-feedback.jsonl"
 SKIP = {".git", "node_modules", "__pycache__", ".DS_Store"}
-MAX_FILES, MAX_TEXT, MAX_NOTE = 5000, 1_000_000, 2000
+MAX_FILES, MAX_TEXT, MAX_NOTE, MAX_HITS = 5000, 1_000_000, 2000, 100
 
 
 def inside(root, rel):
@@ -27,17 +27,57 @@ def tree(root):
     return out
 
 
-def feedback(root):
-    """path -> 마지막 항목. 깨진 줄은 건너뜀."""
-    cur, p = {}, os.path.join(root, FB)
+def entries(root):
+    """피드백 파일의 유효한 줄 전부(시간순). 깨진 줄은 건너뜀. 옛 줄의 status 등 여분 필드는 그대로 두고 UI가 무시."""
+    out, p = [], os.path.join(root, FB)
     if os.path.isfile(p):
         for line in open(p, encoding="utf-8", errors="replace"):
             try:
                 e = json.loads(line)
-                cur[e["path"]] = e
+                e["path"], e["note"]
+                out.append(e)
             except (ValueError, KeyError, TypeError):
                 pass
-    return cur
+    return out
+
+
+def feedback(root):
+    """path -> 마지막 항목."""
+    return {e["path"]: e for e in entries(root)}
+
+
+def readable(root, rel):
+    p = inside(root, rel)
+    return p if p and os.path.isfile(p) else None
+
+
+def recent(root, n=50):
+    r = [{"path": f, "mtime": os.path.getmtime(p)} for f in tree(root) if f != FB and (p := readable(root, f))]
+    return sorted(r, key=lambda x: -x["mtime"])[:n]
+
+
+def search(root, q):
+    """파일명 + 텍스트 내용. 1MB 초과·바이너리 제외, vault 밖으로 나가는 링크 제외."""
+    ql, out = q.lower(), []
+    for rel in tree(root):
+        p = readable(root, rel)
+        if len(out) >= MAX_HITS or not p or rel == FB:
+            continue
+        snip = ""
+        try:
+            if os.path.getsize(p) <= MAX_TEXT:
+                with open(p, "rb") as fh:
+                    data = fh.read()
+                if b"\0" not in data[:8192]:
+                    t = data.decode("utf-8", "replace")
+                    i = t.lower().find(ql)
+                    if i >= 0:
+                        snip = " ".join(t[max(0, i - 40):i + len(q) + 80].split())
+        except OSError:
+            continue
+        if snip or ql in rel.lower():
+            out.append({"path": rel, "name": ql in rel.lower(), "snippet": snip})
+    return out
 
 
 class H(BaseHTTPRequestHandler):
@@ -83,7 +123,12 @@ class H(BaseHTTPRequestHandler):
         if not root:
             return self.send(409, {"error": "vault 미선택"})
         if u.path == "/api/tree":
-            return self.send(200, {"files": tree(root), "feedback": feedback(root)})
+            es = entries(root)
+            return self.send(200, {"files": tree(root), "feedback": {e["path"]: e for e in es}, "notes": es[-1000:]})
+        if u.path == "/api/recent":
+            return self.send(200, {"files": recent(root)})
+        if u.path == "/api/search":
+            return self.send(200, {"hits": search(root, q["q"][:200]) if q.get("q") else []})
         if u.path in ("/api/file", "/raw") or u.path.startswith("/raw/"):
             rel = q.get("path", "") if u.path == "/api/file" else unquote(u.path[5:])
             p = inside(root, rel)
@@ -131,11 +176,14 @@ class H(BaseHTTPRequestHandler):
             s.save(c)
             return self.send(200, {"vault": p})
         if self.path == "/api/feedback" and root:
-            rel, note = str(b.get("path", "")), str(b.get("note", ""))[:MAX_NOTE]
-            p = inside(root, rel)
-            if not p or not os.path.isfile(p):
-                return self.send(400, {"error": "잘못된 경로"})
-            e = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "path": rel, "note": note}
+            rel, note, rt = str(b.get("path", "")), str(b.get("note", ""))[:MAX_NOTE], b.get("reply_to")
+            if not readable(root, rel) or not note.strip():
+                return self.send(400, {"error": "잘못된 경로 또는 빈 메모"})
+            if rt is not None and rt not in {e.get("id") for e in entries(root)}:
+                return self.send(400, {"error": "reply_to 없음"})
+            e = {"id": uuid.uuid4().hex[:12], "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "path": rel, "note": note}
+            if rt:
+                e["reply_to"] = rt
             with open(os.path.join(root, FB), "a", encoding="utf-8") as fh:   # append-only
                 fh.write(json.dumps(e, ensure_ascii=False) + "\n")
             return self.send(200, e)
@@ -164,45 +212,63 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Nidus Vault</title>
 <style>
-:root{--bg:#fafafa;--fg:#222;--mut:#666;--card:#fff;--bd:#ddd;--ac:#1a56db}
-@media(prefers-color-scheme:dark){:root{--bg:#121212;--fg:#e4e4e4;--mut:#999;--card:#1c1c1c;--bd:#333;--ac:#8ab4f8}}
+:root{--bg:#fafafa;--fg:#222;--mut:#666;--card:#fff;--bd:#ddd;--ac:#1a56db;--hv:#0000000d;--sel:#1a56db1f}
+@media(prefers-color-scheme:dark){:root{--bg:#121212;--fg:#e4e4e4;--mut:#999;--card:#1c1c1c;--bd:#333;--ac:#8ab4f8;--hv:#ffffff12;--sel:#8ab4f833}}
 *{box-sizing:border-box}
 body{margin:0;height:100vh;display:flex;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Apple SD Gothic Neo",sans-serif}
-#side{width:300px;min-width:200px;border-right:1px solid var(--bd);overflow:auto;padding:.6em;background:var(--card)}
+#side{width:320px;min-width:220px;border-right:1px solid var(--bd);display:flex;flex-direction:column;background:var(--card)}
+#pane{flex:1;overflow:auto;padding:.4em .5em}
+.hd{padding:.6em .7em;display:flex;gap:.5em;align-items:center;justify-content:space-between}
+.tabs{display:flex;border-bottom:1px solid var(--bd)}
+.tabs button{flex:1;border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:.4em 0}
+.tabs button.on{border-bottom-color:var(--ac);color:var(--ac);font-weight:600}
 #main{flex:1;display:flex;flex-direction:column;min-width:0}
 #view{flex:1;overflow:auto;min-height:0}
-#view iframe,#view img{border:0;width:100%;height:100%;background:#fff}
-#view img{object-fit:contain;height:auto;max-width:100%;width:auto}
+#view iframe{border:0;width:100%;height:100%;background:#fff}
+#view img{max-width:100%;display:block;margin:1em auto}
 .pad{padding:1em 1.5em;max-width:860px}
+.bar{padding:.4em 1em;border-bottom:1px solid var(--bd)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card);border:1px solid var(--bd);padding:.6em;border-radius:6px}
+.md{line-height:1.7;overflow-wrap:anywhere}.md code{background:var(--hv);padding:0 .3em;border-radius:3px;font-family:ui-monospace,Menlo,monospace}
+.md pre code{background:none;padding:0}.md blockquote{margin:.6em 0;padding:.1em 1em;border-left:3px solid var(--bd);color:var(--mut)}
+.md table{border-collapse:collapse;display:block;overflow:auto}.md th,.md td{border:1px solid var(--bd);padding:.3em .7em}.md th{background:var(--card)}
+.md ul,.md ol{padding-left:1.5em}.md a{color:var(--ac)}.fm{margin-bottom:1em}.fm summary{cursor:pointer;color:var(--mut)}
 #fb{border-top:1px solid var(--bd);padding:.5em .8em;background:var(--card);display:flex;gap:.5em;align-items:center;flex-wrap:wrap}
 #fb input[type=text]{flex:1;min-width:200px}
-input,select,button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:5px;padding:.3em .6em}
-button{cursor:pointer}
-details{margin-left:.7em}summary{cursor:pointer}
-.f{display:block;padding:1px 4px;margin-left:.7em;cursor:pointer;overflow-wrap:anywhere;border-radius:4px}
-.f:hover{background:var(--bg)}.f.on{background:var(--ac);color:var(--bg)}
-.mut{color:var(--mut);font-size:12px}.ok{color:#198754}
-li.d{cursor:pointer;list-style:none;padding:2px 0}
+input,textarea,button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:5px;padding:.3em .6em}
+textarea,#pane input{width:100%;margin:.3em 0}
+button{cursor:pointer}button:hover{background:var(--hv)}
+details{margin-left:.9em;border-left:1px solid var(--bd);padding-left:.2em}#pane>details{margin-left:.2em}
+summary{cursor:pointer;list-style:none;padding:2px 6px;border-radius:5px;overflow-wrap:anywhere}summary::-webkit-details-marker{display:none}
+summary::before{content:"📁 "}details[open]>summary::before{content:"📂 "}
+summary:hover,.f:hover,.it:hover{background:var(--hv)}
+.f{display:block;padding:2px 6px;margin-left:.9em;cursor:pointer;overflow-wrap:anywhere;border-radius:5px;color:inherit;text-decoration:none}
+.f.on,.it.on{background:var(--sel);color:var(--ac);font-weight:600}
+.it{display:block;padding:.35em .6em;border-radius:6px;cursor:pointer;color:inherit;text-decoration:none}
+.nm{font-weight:600}.sn{font-style:italic}
+.note{border:1px solid var(--bd);border-radius:6px;padding:.4em .6em;margin:.4em 0;background:var(--bg)}.note a{color:var(--ac);cursor:pointer}
+.note div.t{white-space:pre-wrap;overflow-wrap:anywhere}
+.mut{color:var(--mut);font-size:12px;overflow-wrap:anywhere}
 </style></head><body>
 <div id="side"></div><div id="main"><div id="view"></div><div id="fb" hidden></div></div>
 <script>
+__MD__
 const $=id=>document.getElementById(id);
 const el=(t,txt,cls)=>{const e=document.createElement(t);if(txt!=null)e.textContent=txt;if(cls)e.className=cls;return e};
 const api=(u,b)=>fetch(u,b?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}:{}).then(r=>r.json());
 const raw=p=>"/raw/"+p.split("/").map(encodeURIComponent).join("/");
-let FILES=[],FB={},cur=null,VN="",VP="",OPEN=new Set();
-const key=()=>"nv-open:"+VP;
-function md(src){const root=el("div","","pad");let code=null,list=null;
- const flush=()=>{list=null};
- for(const line of src.split("\n")){
-  if(line.startsWith("```")){if(code){root.appendChild(code);code=null}else{flush();code=el("pre","")}continue}
-  if(code){code.textContent+=line+"\n";continue}
-  const h=line.match(/^(#{1,6})\s+(.*)/),li=line.match(/^\s*[-*]\s+(.*)/);
-  if(h){flush();root.appendChild(el("h"+h[1].length,h[2]))}
-  else if(li){if(!list){list=el("ul");root.appendChild(list)}list.appendChild(el("li",li[1]))}
-  else if(line.trim()){flush();root.appendChild(el("p",line))}else flush()}
- if(code)root.appendChild(code);return root}
+let FILES=[],FB={},NOTES=[],cur=null,VN="",VP="",OPEN=new Set(),TAB="tree",RAW=false,REPLY=null,QS="",TOK=0;
+// vault별 UI 상태(localStorage)
+const ls=(k,v)=>{try{if(v===undefined)return JSON.parse(localStorage.getItem(k+VP)||"null");localStorage.setItem(k+VP,JSON.stringify(v))}catch(e){return null}};
+const saveUI=()=>ls("nv-ui:",{tab:TAB,cur:cur}),saveOpen=()=>ls("nv-open:",[...OPEN]);
+const ICON={html:"🌐",htm:"🌐",md:"📝",markdown:"📝",png:"🖼",jpg:"🖼",jpeg:"🖼",gif:"🖼",webp:"🖼",svg:"🖼",json:"🧾",jsonl:"🧾",csv:"📊"};
+const relTime=t=>{const s=Date.now()/1000-t;return s<60?"방금":s<3600?Math.floor(s/60)+"분 전":s<86400?Math.floor(s/3600)+"시간 전":Math.floor(s/86400)+"일 전"};
+function fixLinks(c){c.querySelectorAll("a[data-md]").forEach(a=>{const h=a.getAttribute("href");a.removeAttribute("data-md");
+ if(/^(https?:|mailto:)/i.test(h)){a.target="_blank";a.rel="noopener noreferrer";return}
+ if(h[0]==="#")return;
+ const base=cur.split("/").slice(0,-1);
+ try{h.split("#")[0].split("?")[0].split("/").forEach(s=>{if(s==="..")base.pop();else if(s&&s!==".")base.push(decodeURIComponent(s))})}catch(e){}
+ const p=base.join("/");a.href="#";a.onclick=e=>{e.preventDefault();if(FILES.includes(p))show(p)}})}
 async function chooser(path){const v=$("view");v.textContent="";$("fb").hidden=true;
  const st=await api("/api/state"),b=await api("/api/browse?path="+encodeURIComponent(path||st.vault||st.home));
  const box=el("div",null,"pad");box.appendChild(el("h2","vault 폴더 선택"));
@@ -212,42 +278,123 @@ async function chooser(path){const v=$("view");v.textContent="";$("fb").hidden=t
  const use=el("button","이 폴더를 vault로 열기");use.onclick=()=>openVault(b.path);
  box.append(inp,go," ",use);
  if(b.error){box.appendChild(el("p",b.error))}else{
-  const up=el("div","↑ 상위 폴더","d");up.style.cssText="cursor:pointer;margin-top:.6em";up.onclick=()=>chooser(b.parent);box.appendChild(up);
+  const up=el("div","↑ 상위 폴더");up.style.cssText="cursor:pointer;margin-top:.6em";up.onclick=()=>chooser(b.parent);box.appendChild(up);
   b.dirs.forEach(d=>{const x=el("div","📁 "+d);x.style.cssText="cursor:pointer;padding:2px 0";x.onclick=()=>chooser(b.path+(b.path.endsWith("/")?"":"/")+d);box.appendChild(x)})}
  v.appendChild(box)}
-async function openVault(p){const r=await api("/api/open",{path:p});if(r.error)return alert(r.error);cur=null;load()}
-async function load(){const st=await api("/api/state");if(!st.vault)return chooser();VN=st.vault.split("/").pop();if(VP!==st.vault){VP=st.vault;try{OPEN=new Set(JSON.parse(localStorage.getItem(key())||"[]"))}catch(e){OPEN=new Set()}}
- const t=await api("/api/tree");FILES=t.files;FB=t.feedback;side();if(cur)show(cur,true);else{$("view").textContent="";$("fb").hidden=true;
-  const f=FILES.find(x=>x.endsWith(".html"));if(f)show(f)}}
-function side(){const S=$("side");S.textContent="";
- const top=el("div");top.appendChild(el("b",VN));const sw=el("button","폴더 변경");sw.style.marginLeft=".5em";sw.onclick=()=>chooser();top.appendChild(sw);S.appendChild(top);
- if(cur){const ps=cur.split("/");ps.pop();ps.forEach((_,i)=>OPEN.add(ps.slice(0,i+1).join("/")))}
- const nn=FILES.filter(f=>(FB[f]||{}).note).length;S.appendChild(el("div",FILES.length+"개 파일 · 메모 "+nn,"mut"));
+async function openVault(p){const r=await api("/api/open",{path:p});if(r.error)return alert(r.error);load()}
+async function load(){const st=await api("/api/state");if(!st.vault)return chooser();
+ if(VP!==st.vault){VP=st.vault;VN=VP.split("/").pop();OPEN=new Set(ls("nv-open:")||[]);const u=ls("nv-ui:")||{};TAB=u.tab||"tree";cur=u.cur||null}
+ const t=await api("/api/tree");FILES=t.files;FB=t.feedback;NOTES=t.notes;
+ if(cur&&!FILES.includes(cur))cur=null;
+ chrome();
+ if(cur)show(cur);else{$("view").textContent="";$("fb").hidden=true;const f=FILES.find(x=>/\.html?$/.test(x));if(f)show(f)}}
+function chrome(){const S=$("side");S.textContent="";
+ const hd=el("div",null,"hd");hd.appendChild(el("b",VN));const sw=el("button","폴더 변경");sw.onclick=()=>chooser();hd.appendChild(sw);
+ const tabs=el("div",null,"tabs");
+ [["tree","폴더"],["recent","최근"],["search","검색"],["fbk","소통"]].forEach(([k,n])=>{const b=el("button",n,k===TAB?"on":"");b.onclick=()=>{TAB=k;saveUI();chrome()};tabs.appendChild(b)});
+ const P=el("div");P.id="pane";S.append(hd,tabs,P);pane()}
+function pane(){const P=$("pane");P.textContent="";({tree:paneTree,recent:paneRecent,search:paneSearch,fbk:paneFbk})[TAB](P)}
+function paneTree(P){
+ if(cur){const ps=cur.split("/");ps.pop();ps.forEach((_,i)=>OPEN.add(ps.slice(0,i+1).join("/")));saveOpen()}
+ const nn=FILES.filter(f=>(FB[f]||{}).note).length;P.appendChild(el("div",FILES.length+"개 파일 · 메모 "+nn,"mut"));
  const root={};FILES.forEach(f=>{let n=root;const ps=f.split("/");ps.slice(0,-1).forEach(p=>n=n[p]??={});n[ps.at(-1)]=f});
  (function walk(n,parent,pre){Object.keys(n).sort((a,b)=>(typeof n[a]==="string")-(typeof n[b]==="string")||a.localeCompare(b)).forEach(k=>{
-   if(typeof n[k]==="string"){const f=n[k],a=el("a",((FB[f]||{}).note?"✎ ":"")+k,"f"+(f===cur?" on":""));a.onclick=()=>show(f);parent.appendChild(a)}
-   else{const id=pre+k,d=el("details"),s=el("summary",k);d.appendChild(s);d.open=OPEN.has(id);
-   d.ontoggle=()=>{d.open?OPEN.add(id):OPEN.delete(id);try{localStorage.setItem(key(),JSON.stringify([...OPEN]))}catch(e){}};walk(n[k],d,id+"/");parent.appendChild(d)}})})(root,S,"")}
-async function show(f,keep){cur=f;side();const v=$("view");v.textContent="";const ext=f.split(".").pop().toLowerCase();
+   if(typeof n[k]==="string"){const f=n[k],a=el("a",(ICON[k.split(".").pop().toLowerCase()]||"📄")+" "+k+((FB[f]||{}).note?" ✎":""),"f"+(f===cur?" on":""));a.onclick=()=>show(f);parent.appendChild(a)}
+   else{const id=pre+k,d=el("details");d.appendChild(el("summary",k));d.open=OPEN.has(id);
+    d.ontoggle=()=>{d.open?OPEN.add(id):OPEN.delete(id);saveOpen()};walk(n[k],d,id+"/");parent.appendChild(d)}})})(root,P,"")}
+function item(p,sub,snip){const a=el("a",null,"it"+(p===cur?" on":""));a.appendChild(el("div",p.split("/").pop(),"nm"));
+ a.appendChild(el("div",p+(sub?" · "+sub:""),"mut"));if(snip)a.appendChild(el("div",snip,"mut sn"));a.onclick=()=>show(p);return a}
+async function paneRecent(P){const r=await api("/api/recent");r.files.forEach(x=>P.appendChild(item(x.path,relTime(x.mtime))))}
+function paneSearch(P){const i=el("input");i.type="search";i.placeholder="파일명·내용 검색";i.value=QS;const R=el("div");let t;
+ const run=async()=>{QS=i.value.trim();R.textContent="";if(!QS)return;const r=await api("/api/search?q="+encodeURIComponent(QS));if(i.value.trim()!==QS)return;
+  R.textContent="";r.hits.forEach(h=>R.appendChild(item(h.path,h.name?"파일명":"",h.snippet)));if(!r.hits.length)R.appendChild(el("div","결과 없음","mut"))};
+ i.oninput=()=>{clearTimeout(t);t=setTimeout(run,250)};P.append(i,R);if(QS)run();i.focus()}
+async function post(path,note,reply){if(!path||!note.trim())return false;
+ const r=await api("/api/feedback",{path:path,note:note,reply_to:reply||undefined});if(r.error){alert(r.error);return false}
+ REPLY=null;const t=await api("/api/tree");FB=t.feedback;NOTES=t.notes;if(TAB==="fbk"||TAB==="tree")pane();return r}
+function paneFbk(P){const box=el("div",null,"note");box.appendChild(el("div",cur?"대상: "+cur:"문서를 먼저 여세요","mut"));
+ if(REPLY){const c=el("a","↳ 답글 대상 "+REPLY+" (취소)");c.onclick=()=>{REPLY=null;pane()};box.appendChild(c)}
+ const ta=el("textarea");ta.rows=3;ta.placeholder="AI에게 남길 메모";const b=el("button","메모 저장");
+ b.onclick=()=>post(cur,ta.value,REPLY);box.append(ta,b);P.appendChild(box);
+ const byId={};NOTES.forEach(n=>byId[n.id]=n);
+ const card=(n,d)=>{const c=el("div",null,"note");c.style.marginLeft=Math.min(d,4)*12+"px";
+  const a=el("a",n.path);a.onclick=()=>show(n.path);c.appendChild(a);
+  c.appendChild(el("div",[n.ts,n.id].filter(Boolean).join(" · "),"mut"));c.appendChild(el("div",n.note,"t"));
+  if(n.id){const r=el("a","답글");r.onclick=()=>{REPLY=n.id;pane()};c.appendChild(r)}
+  P.appendChild(c);if(n.id&&d<8)NOTES.filter(k=>k.reply_to===n.id).forEach(k=>card(k,d+1))};
+ NOTES.filter(n=>!n.reply_to||!byId[n.reply_to]).reverse().forEach(n=>card(n,0))}
+async function show(f){const my=++TOK;cur=f;saveUI();if(TAB==="tree")pane();const v=$("view");v.textContent="";const ext=f.split(".").pop().toLowerCase();
  if(ext==="html"||ext==="htm"){const i=el("iframe");i.setAttribute("sandbox","allow-scripts");i.src=raw(f);v.appendChild(i)}
- else if(["png","jpg","jpeg","gif","webp","svg"].includes(ext)){const i=el("img");i.src=raw(f);v.appendChild(i)}
+ else if(ICON[ext]==="🖼"){const i=el("img");i.src=raw(f);v.appendChild(i)}
  else if(["md","markdown","txt","json","jsonl","csv","log","py","js","yaml","yml","toml","sh"].includes(ext)){
-  const r=await api("/api/file?path="+encodeURIComponent(f));
-  v.appendChild(ext==="md"||ext==="markdown"?md(r.text):Object.assign(el("pre",r.text),{className:"pad"}));
-  if(r.truncated)v.appendChild(el("p","(1MB까지만 표시)","mut"))}
- else{const r=await api("/api/file?path="+encodeURIComponent(f)),b=el("div",null,"pad");
+  const r=await api("/api/file?path="+encodeURIComponent(f));if(my!==TOK)return;
+  const isMd=ext==="md"||ext==="markdown";
+  if(isMd){const bar=el("div",null,"bar"),tg=el("button",RAW?"렌더로 보기":"원문 보기");tg.onclick=()=>{RAW=!RAW;show(f)};bar.appendChild(tg);v.appendChild(bar)}
+  const c=el("div",null,"pad"+(isMd&&!RAW?" md":""));
+  if(isMd&&!RAW){c.innerHTML=mdToHtml(r.text);fixLinks(c)}else c.appendChild(el("pre",r.text));
+  v.appendChild(c);if(r.truncated)v.appendChild(el("p","(1MB까지만 표시)","mut"))}
+ else{const r=await api("/api/file?path="+encodeURIComponent(f));if(my!==TOK)return;const b=el("div",null,"pad");
   b.appendChild(el("p",f));b.appendChild(el("p","크기 "+r.size+" B · 수정 "+new Date(r.mtime*1000).toLocaleString(),"mut"));
   const a=el("a","원본 열기");a.href=raw(f);a.target="_blank";b.appendChild(a);v.appendChild(b)}
  form(f)}
 function form(f){const b=$("fb");b.hidden=false;b.textContent="";const e=FB[f]||{};
-  const note=el("input");note.type="text";note.placeholder="피드백 메모";note.value=e.note||"";
- const save=el("button","저장");const msg=el("span",e.ts?"마지막 저장 "+e.ts:"","mut");
- save.onclick=async()=>{const r=await api("/api/feedback",{path:f,note:note.value});
-  if(r.error)return alert(r.error);FB[f]=r;msg.textContent="저장됨 "+r.ts;side()};
+ const note=el("input");note.type="text";note.placeholder="피드백 메모";
+ const save=el("button","저장");const msg=el("span",e.note?"마지막 메모: "+e.note:"","mut");
+ save.onclick=async()=>{const r=await post(f,note.value);if(r){note.value="";msg.textContent="저장됨 "+r.ts}};
  b.append(note,save,msg)}
 load();
 </script></body></html>
 """
+
+MD_JS = r"""function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}
+function unesc(s){return s.replace(/&quot;/g,'"').replace(/&gt;/g,">").replace(/&lt;/g,"<").replace(/&amp;/g,"&")}
+// 링크는 http(s)/mailto/상대경로만. 스킴(콜론이 첫 / ? # 앞에 있음)이 그 외면 버림
+function safeUrl(u){u=u.trim();return /^(https?:|mailto:)/i.test(u)||!/^[^\/?#]*:/.test(u)?u:""}
+function inl(s){const codes=[];
+ s=s.replace(/`([^`]+)`/g,(_,c)=>{codes.push(c);return "\u0000"+(codes.length-1)+"\u0000"});
+ s=esc(s);
+ s=s.replace(/\[([^\]]*)\]\(([^)\s]*)\)/g,(_,t,u)=>{const k=safeUrl(unesc(u));return k?'<a href="'+esc(k)+'" data-md="1">'+t+"</a>":t});
+ s=s.replace(/\*\*([^*]+)\*\*/g,"<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*]*)\*/g,"$1<i>$2</i>").replace(/~~([^~]+)~~/g,"<s>$1</s>");
+ return s.replace(/\u0000(\d+)\u0000/g,(_,i)=>"<code>"+esc(codes[i]||"")+"</code>")}
+const LI=/^(\s*)([-*+]|\d+\.)\s+(.*)/,HR=/^\s*([-*_])(\s*\1){2,}\s*$/,SEP=/^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const cells=l=>l.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map(c=>c.trim());
+function listHtml(items){let i=0;
+ function lvl(ind){const tag=/\d/.test(items[i].mark)?"ol":"ul";let h="<"+tag+">";
+  while(i<items.length&&items[i].ind>=ind){
+   if(items[i].ind>ind){h+=lvl(items[i].ind);continue}
+   let t=items[i++].text,cb="";const c=t.match(/^\[([ xX])\]\s+(.*)/);
+   if(c){cb='<input type="checkbox" disabled'+(c[1]!==" "?" checked":"")+"> ";t=c[2]}
+   h+="<li>"+cb+inl(t);if(i<items.length&&items[i].ind>ind)h+=lvl(items[i].ind);h+="</li>"}
+  return h+"</"+tag+">"}
+ return lvl(items[0].ind)}
+function blocks(L){let h="",i=0;
+ const start=l=>/^\s*```/.test(l)||/^#{1,6}\s/.test(l)||/^\s*>/.test(l)||LI.test(l)||HR.test(l);
+ while(i<L.length){const l=L[i];
+  if(!l.trim()){i++;continue}
+  if(/^\s*```/.test(l)){const b=[];i++;while(i<L.length&&!/^\s*```/.test(L[i]))b.push(L[i++]);i++;h+="<pre><code>"+esc(b.join("\n"))+"</code></pre>";continue}
+  let m=l.match(/^(#{1,6})\s+(.*)/);if(m){h+="<h"+m[1].length+">"+inl(m[2])+"</h"+m[1].length+">";i++;continue}
+  if(HR.test(l)){h+="<hr>";i++;continue}
+  if(/^\s*>/.test(l)){const b=[];while(i<L.length&&/^\s*>/.test(L[i]))b.push(L[i++].replace(/^\s*>\s?/,""));h+="<blockquote>"+blocks(b)+"</blockquote>";continue}
+  if(l.includes("|")&&i+1<L.length&&SEP.test(L[i+1])&&L[i+1].includes("-")){
+   const hd=cells(l);i+=2;let t="<table><thead><tr>"+hd.map(c=>"<th>"+inl(c)+"</th>").join("")+"</tr></thead><tbody>";
+   while(i<L.length&&L[i].trim()&&L[i].includes("|"))t+="<tr>"+cells(L[i++]).map(c=>"<td>"+inl(c)+"</td>").join("")+"</tr>";
+   h+=t+"</tbody></table>";continue}
+  if(LI.test(l)){const it=[];
+   while(i<L.length){const x=L[i].match(LI);
+    if(x)it.push({ind:x[1].replace(/\t/g,"    ").length,mark:x[2],text:x[3]});
+    else if(L[i].trim()&&/^\s/.test(L[i]))it[it.length-1].text+=" "+L[i].trim();
+    else if(!L[i].trim()&&i+1<L.length&&LI.test(L[i+1])){}else break;
+    i++}
+   h+=listHtml(it);continue}
+  const p=[];while(i<L.length&&L[i].trim()&&!(p.length&&start(L[i])))p.push(L[i++].trim());
+  h+="<p>"+inl(p.join(" "))+"</p>"}
+ return h}
+function mdToHtml(src){src=src.replace(/\r/g,"").replace(/\u0000/g,"");let fm="";
+ const m=src.match(/^---\n([\s\S]*?)\n---[ \t]*(\n|$)/);
+ if(m){fm='<details class="fm"><summary>frontmatter</summary><pre>'+esc(m[1])+"</pre></details>";src=src.slice(m[0].length)}
+ return fm+blocks(src.split("\n"))}
+"""
+PAGE = PAGE.replace("__MD__", MD_JS)
 
 
 def main(argv):
