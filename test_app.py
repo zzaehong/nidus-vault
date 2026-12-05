@@ -31,11 +31,11 @@ with tempfile.TemporaryDirectory() as t:
         for p in ("/raw/../secret.txt", "/raw/%2e%2e/secret.txt", "/raw/..%2fsecret.txt", "/raw/link.txt",
                   "/api/file?path=../secret.txt", "/api/file?path=" + out, "/api/file?path=link.txt"):
             c, body = req(base, p); assert c == 404 and b"SECRET" not in body, (p, c)
-        assert req(base, "/api/feedback", {"path": "../secret.txt", "status": "확인", "note": ""})[0] == 400
-        assert req(base, "/api/feedback", {"path": "a.html", "status": "x", "note": ""})[0] == 400
-        # 피드백: append-only, 원본 불변
-        for st, n in (("대기", "1"), ("확인", "2")):
-            assert req(base, "/api/feedback", {"path": "a.html", "status": st, "note": n})[0] == 200
+        assert req(base, "/api/feedback", {"path": "../secret.txt", "note": ""})[0] == 400
+                # 피드백: append-only, 원본 불변
+        for n in ("1", "2"):
+            assert req(base, "/api/feedback", {"path": "a.html", "note": n})[0] == 200
+        assert "status" not in json.loads(req(base, "/api/tree")[1])["feedback"]["a.html"]
         assert open(v + "/a.html").read() == "<p>hi</p>"
         assert len(open(v + "/.nidus-feedback.jsonl").read().splitlines()) == 2
         fb = json.loads(req(base, "/api/tree")[1])["feedback"]; assert fb["a.html"]["note"] == "2"

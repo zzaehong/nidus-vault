@@ -8,7 +8,6 @@ CONFIG = os.path.expanduser("~/.nidus-vault.json")   # 최근 폴더만 로컬�
 FB = ".nidus-feedback.jsonl"
 SKIP = {".git", "node_modules", "__pycache__", ".DS_Store"}
 MAX_FILES, MAX_TEXT, MAX_NOTE = 5000, 1_000_000, 2000
-STATUS = ("대기", "확인")
 
 
 def inside(root, rel):
@@ -132,11 +131,11 @@ class H(BaseHTTPRequestHandler):
             s.save(c)
             return self.send(200, {"vault": p})
         if self.path == "/api/feedback" and root:
-            rel, st, note = str(b.get("path", "")), b.get("status"), str(b.get("note", ""))[:MAX_NOTE]
+            rel, note = str(b.get("path", "")), str(b.get("note", ""))[:MAX_NOTE]
             p = inside(root, rel)
-            if not p or not os.path.isfile(p) or st not in STATUS:
-                return self.send(400, {"error": "잘못된 경로 또는 상태"})
-            e = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "path": rel, "status": st, "note": note}
+            if not p or not os.path.isfile(p):
+                return self.send(400, {"error": "잘못된 경로"})
+            e = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "path": rel, "note": note}
             with open(os.path.join(root, FB), "a", encoding="utf-8") as fh:   # append-only
                 fh.write(json.dumps(e, ensure_ascii=False) + "\n")
             return self.send(200, e)
@@ -192,7 +191,8 @@ const $=id=>document.getElementById(id);
 const el=(t,txt,cls)=>{const e=document.createElement(t);if(txt!=null)e.textContent=txt;if(cls)e.className=cls;return e};
 const api=(u,b)=>fetch(u,b?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}:{}).then(r=>r.json());
 const raw=p=>"/raw/"+p.split("/").map(encodeURIComponent).join("/");
-let FILES=[],FB={},cur=null,VN="";
+let FILES=[],FB={},cur=null,VN="",VP="",OPEN=new Set();
+const key=()=>"nv-open:"+VP;
 function md(src){const root=el("div","","pad");let code=null,list=null;
  const flush=()=>{list=null};
  for(const line of src.split("\n")){
@@ -216,16 +216,18 @@ async function chooser(path){const v=$("view");v.textContent="";$("fb").hidden=t
   b.dirs.forEach(d=>{const x=el("div","📁 "+d);x.style.cssText="cursor:pointer;padding:2px 0";x.onclick=()=>chooser(b.path+(b.path.endsWith("/")?"":"/")+d);box.appendChild(x)})}
  v.appendChild(box)}
 async function openVault(p){const r=await api("/api/open",{path:p});if(r.error)return alert(r.error);cur=null;load()}
-async function load(){const st=await api("/api/state");if(!st.vault)return chooser();VN=st.vault.split("/").pop();
+async function load(){const st=await api("/api/state");if(!st.vault)return chooser();VN=st.vault.split("/").pop();if(VP!==st.vault){VP=st.vault;try{OPEN=new Set(JSON.parse(localStorage.getItem(key())||"[]"))}catch(e){OPEN=new Set()}}
  const t=await api("/api/tree");FILES=t.files;FB=t.feedback;side();if(cur)show(cur,true);else{$("view").textContent="";$("fb").hidden=true;
   const f=FILES.find(x=>x.endsWith(".html"));if(f)show(f)}}
 function side(){const S=$("side");S.textContent="";
  const top=el("div");top.appendChild(el("b",VN));const sw=el("button","폴더 변경");sw.style.marginLeft=".5em";sw.onclick=()=>chooser();top.appendChild(sw);S.appendChild(top);
- const nd=FILES.filter(f=>(FB[f]||{}).status==="확인").length;S.appendChild(el("div",FILES.length+"개 파일 · 확인 "+nd,"mut"));
+ if(cur){const ps=cur.split("/");ps.pop();ps.forEach((_,i)=>OPEN.add(ps.slice(0,i+1).join("/")))}
+ const nn=FILES.filter(f=>(FB[f]||{}).note).length;S.appendChild(el("div",FILES.length+"개 파일 · 메모 "+nn,"mut"));
  const root={};FILES.forEach(f=>{let n=root;const ps=f.split("/");ps.slice(0,-1).forEach(p=>n=n[p]??={});n[ps.at(-1)]=f});
- (function walk(n,parent){Object.keys(n).sort((a,b)=>(typeof n[a]==="string")-(typeof n[b]==="string")||a.localeCompare(b)).forEach(k=>{
-   if(typeof n[k]==="string"){const f=n[k],a=el("a",((FB[f]||{}).status==="확인"?"✓ ":"")+k,"f"+(f===cur?" on":""));a.onclick=()=>show(f);parent.appendChild(a)}
-   else{const d=el("details"),s=el("summary",k);d.appendChild(s);walk(n[k],d);parent.appendChild(d)}})})(root,S)}
+ (function walk(n,parent,pre){Object.keys(n).sort((a,b)=>(typeof n[a]==="string")-(typeof n[b]==="string")||a.localeCompare(b)).forEach(k=>{
+   if(typeof n[k]==="string"){const f=n[k],a=el("a",((FB[f]||{}).note?"✎ ":"")+k,"f"+(f===cur?" on":""));a.onclick=()=>show(f);parent.appendChild(a)}
+   else{const id=pre+k,d=el("details"),s=el("summary",k);d.appendChild(s);d.open=OPEN.has(id);
+   d.ontoggle=()=>{d.open?OPEN.add(id):OPEN.delete(id);try{localStorage.setItem(key(),JSON.stringify([...OPEN]))}catch(e){}};walk(n[k],d,id+"/");parent.appendChild(d)}})})(root,S,"")}
 async function show(f,keep){cur=f;side();const v=$("view");v.textContent="";const ext=f.split(".").pop().toLowerCase();
  if(ext==="html"||ext==="htm"){const i=el("iframe");i.setAttribute("sandbox","allow-scripts");i.src=raw(f);v.appendChild(i)}
  else if(["png","jpg","jpeg","gif","webp","svg"].includes(ext)){const i=el("img");i.src=raw(f);v.appendChild(i)}
@@ -238,12 +240,11 @@ async function show(f,keep){cur=f;side();const v=$("view");v.textContent="";cons
   const a=el("a","원본 열기");a.href=raw(f);a.target="_blank";b.appendChild(a);v.appendChild(b)}
  form(f)}
 function form(f){const b=$("fb");b.hidden=false;b.textContent="";const e=FB[f]||{};
- const sel=el("select");["대기","확인"].forEach(s=>{const o=el("option",s);o.value=s;sel.appendChild(o)});sel.value=e.status||"대기";
- const note=el("input");note.type="text";note.placeholder="피드백 메모";note.value=e.note||"";
+  const note=el("input");note.type="text";note.placeholder="피드백 메모";note.value=e.note||"";
  const save=el("button","저장");const msg=el("span",e.ts?"마지막 저장 "+e.ts:"","mut");
- save.onclick=async()=>{const r=await api("/api/feedback",{path:f,status:sel.value,note:note.value});
+ save.onclick=async()=>{const r=await api("/api/feedback",{path:f,note:note.value});
   if(r.error)return alert(r.error);FB[f]=r;msg.textContent="저장됨 "+r.ts;side()};
- b.append(sel,note,save,msg)}
+ b.append(note,save,msg)}
 load();
 </script></body></html>
 """
